@@ -23,6 +23,7 @@ LinkedIn-only settings live under `linkedin_settings:` in profile.yaml
 imports helpers from it -- the Naukri flow is untouched.
 """
 import csv
+import os
 import re
 import time
 from datetime import datetime
@@ -35,10 +36,11 @@ from common.profile import Profile
 from common import guard, llm
 from common import learned_answers
 from common import job_match
+from common.seen_jobs import SeenJobs
 from common.human_input import ask_user
 # Shared, side-effect-free helpers from the Naukri flow (imported, not modified).
 from naukri_apply import (
-    LOG_FILE, TRIGGER_PHRASES, StopRun, SkipJob,
+    LOG_FILE, REMOTE_TAG, TRIGGER_PHRASES, StopRun, SkipJob,
     log_row, load_already_applied, _job_key, _mentions, find_excluded_tech,
     passes_filters, safe_evaluate, _save_debug_screenshot, _auto_decide_option,
     _default_option, _ai_strict_option, _SKIP_LIKE, _is_sensitive_field, _personal_detail, _fallback_text,
@@ -106,12 +108,19 @@ def post_pass_reserve(profile: Profile, cfg: dict) -> dict:
     """Searches / page views to leave unused today for linkedin_post_mailer.py
     (one search per outreach query, one profile view per connection request).
     linkedin_settings.reserve_for_posts: false gives Easy Apply the whole budget."""
-    if not cfg.get("reserve_for_posts", True):
+    # JOB_APPLY_NO_POST_RESERVE=1: a manual re-run after the daily pass, when the
+    # hiring-post pass is done for today and Easy Apply can use what's left.
+    if not cfg.get("reserve_for_posts", True) or os.environ.get("JOB_APPLY_NO_POST_RESERVE"):
         return {"searches": 0, "views": 0}
     from linkedin_post_mailer import outreach_settings  # imported here: the mailer imports this module
     out = outreach_settings(profile)
     queries = len(out.get("search_roles") or []) * len(out.get("search_locations") or [])
     connects = int(out.get("max_connections_per_run") or 0) if out.get("connect_without_email", True) else 0
+    # HR / recruiter people-search pass (linkedin_connect.py --hr) runs after it too.
+    from linkedin_connect import hr_settings
+    hr = hr_settings(profile)
+    if hr.get("enabled", True):
+        queries += len(hr.get("keywords") or []) * int(hr.get("pages_per_keyword") or 1)
     return {"searches": queries, "views": connects}
 
 
@@ -203,14 +212,23 @@ def page_has_stop_signal(page) -> str | None:
 # ---------------------------------------------------------------- search
 
 def search_url(role: str, profile: Profile, cfg: dict, page_no: int) -> str:
-    params = {"keywords": role, "f_AL": "true", "sortBy": "DD"}
-    if cfg.get("search_location"):
-        params["location"] = cfg["search_location"]
-    if cfg.get("geo_id"):
-        params["geoId"] = cfg["geo_id"]
+    remote = role.endswith(REMOTE_TAG)
+    params = {"keywords": role.removesuffix(REMOTE_TAG), "f_AL": "true", "sortBy": "DD"}
+    if remote:
+        # Remote work type (f_WT=2) anywhere in the country, not just your city.
+        params["f_WT"] = "2"
+        if cfg.get("remote_search_location"):
+            params["location"] = cfg["remote_search_location"]
+        if cfg.get("remote_geo_id"):
+            params["geoId"] = cfg["remote_geo_id"]
+    else:
+        if cfg.get("search_location"):
+            params["location"] = cfg["search_location"]
+        if cfg.get("geo_id"):
+            params["geoId"] = cfg["geo_id"]
     if cfg.get("experience_levels"):
         params["f_E"] = ",".join(str(x) for x in cfg["experience_levels"])
-    days = profile.data.get("job_freshness_days")
+    days = profile.catchup_freshness_days("linkedin")
     if days:
         params["f_TPR"] = f"r{int(days) * 86400}"
     if page_no > 1:
@@ -218,19 +236,47 @@ def search_url(role: str, profile: Profile, cfg: dict, page_no: int) -> str:
     return "https://www.linkedin.com/jobs/search/?" + urlencode(params)
 
 
+NEW_CARD_SELECTOR = '[componentkey^="job-card-component-ref-"]'
+
+
 def enumerate_cards(page) -> list[dict]:
     """Job cards on a search page. LinkedIn only renders cards near the
-    viewport, so each one is scrolled into view before reading it."""
+    viewport, so each one is scrolled into view before reading it.
+    Old layout: li[data-occludable-job-id]. New layout (/jobs/search-results/,
+    since ~Oct 2026) has scrambled classes -- each card is only marked by
+    componentkey="job-card-component-ref-<jobId>"."""
     return safe_evaluate(page, """
         async () => {
             const sleep = ms => new Promise(r => setTimeout(r, ms));
+            const NEW = '""" + NEW_CARD_SELECTOR + """';
             const items = () => {
                 const li = [...document.querySelectorAll('li[data-occludable-job-id]')];
-                return li.length ? li : [...document.querySelectorAll('[data-job-id]')];
+                if (li.length) return li;
+                const old = [...document.querySelectorAll('[data-job-id]')];
+                if (old.length) return old;
+                // The card and its inner wrapper both carry the key -- keep the outer one.
+                return [...document.querySelectorAll(NEW)].filter(el => !el.parentElement.closest(NEW));
             };
             for (const el of items()) { el.scrollIntoView({block: 'center'}); await sleep(150); }
             const first = el => (el?.innerText || '').trim().split('\\n')[0].trim();
+            const newCard = el => {
+                const id = el.getAttribute('componentkey').replace('job-card-component-ref-', '');
+                const ps = [...el.querySelectorAll('p')];
+                const dismiss = el.querySelector('button[aria-label^="Dismiss "]')?.getAttribute('aria-label') || '';
+                const title = dismiss.replace(/^Dismiss /, '').replace(/ job$/, '').trim()
+                    || first(ps[0]?.querySelector('span') || ps[0]);
+                const text = el.innerText || '';
+                return {
+                    jobId: id,
+                    title: title.replace(/ with verification$/i, '').trim(),
+                    company: first(ps[1]),
+                    location: first(ps[2]),
+                    state: /^\\s*applied\\b/im.test(text) ? 'Applied' : '',
+                    href: 'https://www.linkedin.com/jobs/view/' + id + '/',
+                };
+            };
             return items().map(el => {
+                if (el.hasAttribute('componentkey')) return newCard(el);
                 const id = el.getAttribute('data-occludable-job-id') || el.getAttribute('data-job-id');
                 const a = el.querySelector('a[href*="/jobs/view/"]');
                 const title = first(el.querySelector(
@@ -745,8 +791,19 @@ def fill_step(page, state: dict, profile: Profile, job_context: str, timeout_s: 
                 continue  # prefilled by LinkedIn (email, phone, earlier answers) -- leave it
 
             if kind == "single_checkbox":
-                # Usually "I agree to the terms" / consent boxes.
-                page.locator(f'[data-ja="{field["key"]}"]').first.check(force=True, timeout=3000)
+                # Usually "I agree to the terms" / consent boxes. But education /
+                # work-history sections have "I currently attend this institution" /
+                # "I currently work here" boxes -- ticking those states something
+                # untrue (you graduated), so leave every "currently ..." box alone.
+                if re.search(r"\bcurrent(ly)?\b|still (attend|work)|present", question, re.I):
+                    continue
+                box = page.locator(f'[data-ja="{field["key"]}"]').first
+                try:
+                    box.scroll_into_view_if_needed(timeout=2000)
+                    box.check(force=True, timeout=3000)
+                except Exception:
+                    # Inside a scrolled modal Playwright may call it "outside the viewport".
+                    box.evaluate("e => { if (!e.checked) e.click(); }")
                 continue
 
             if kind in ("radio", "checkbox", "select"):
@@ -931,9 +988,18 @@ def run():
         else:
             browser = p.chromium.launch(headless=False, slow_mo=150)
         context, page = open_logged_in_context(browser)
-        # Shared across searches, so a job found by "React JS" isn't reopened under "Node JS".
-        seen_job_ids = set()
+        # Shared across searches AND across runs (seen_jobs.json), so a job found by
+        # "React JS" isn't reopened under "Node JS", and yesterday's jobs don't eat
+        # today's search budget.
+        seen_job_ids = SeenJobs("linkedin")
+        print(f"{len(seen_job_ids)} jobs already looked at in the last few days won't be re-checked.")
         searches = job_match.search_terms(profile)
+        # Remote searches go right after the first few city searches, so they
+        # still get a turn before the day's search budget runs out.
+        remote = [t + REMOTE_TAG for t in cfg.get("remote_search_terms") or []]
+        searches = searches[:3] + remote + searches[3:]
+        if os.environ.get("JOB_APPLY_REMOTE_ONLY"):  # manual re-run: city searches already done today
+            searches = remote
         print(f"Searching {len(searches)} terms: {', '.join(searches)}")
 
         # Leave room in today's LinkedIn budget for the hiring-post pass that runs
@@ -948,14 +1014,29 @@ def run():
         # come first instead of the whole budget going to pages of the first term.
         search_seen = {role: set() for role in searches}  # end-of-results detection per search
         active = list(searches)
+        # Per-term page offset: a term an earlier run left half-read jumps
+        # straight to the first page it never reached (see SeenJobs.resume_page).
+        offset = {role: 0 for role in searches}
+        resume_to = {}  # term -> deepest page read before, once it has jumped
+        for role in searches:
+            # Re-run on the same day: start at the first page not read yet.
+            today = seen_job_ids.resume_today(role)
+            if today:
+                offset[role], resume_to[role] = today, today
+                print(f"{role}: pages 1-{today} were read earlier today -- starting at page {today + 1}.")
+        max_pages = int(cfg["max_pages_per_role"])
         try:
-            for page_no in range(1, int(cfg["max_pages_per_role"]) + 1):
+            for round_no in range(1, max_pages + 1):
                 if applied >= max_apply or not active:
                     break
 
                 for role in list(active):
                     if applied >= max_apply:
                         break
+                    page_no = round_no + offset[role]
+                    if page_no > max_pages:
+                        active.remove(role)
+                        continue
 
                     if not guard.take("linkedin", "searches", profile, reserve["searches"]):
                         raise StopRun("today's LinkedIn search budget is used up (safety: in profile.yaml)")
@@ -964,7 +1045,8 @@ def run():
                     try:
                         page.goto(url, wait_until="domcontentloaded")
                         page.wait_for_selector('li[data-occludable-job-id], [data-job-id], '
-                                               '.jobs-search-no-results-banner', timeout=15000)
+                                               '.jobs-search-no-results-banner, ' + NEW_CARD_SELECTOR,
+                                               timeout=15000)
                     except PWTimeout:
                         pass
                     except Exception as e:
@@ -980,21 +1062,34 @@ def run():
                     cards = enumerate_cards(page)
                     if not [c for c in cards if c["jobId"] not in search_seen[role]]:
                         print("No new listings -- last page for this search.")
+                        seen_job_ids.finished(role)
                         active.remove(role)
                         continue
                     search_seen[role].update(c["jobId"] for c in cards)
                     new_cards = [c for c in cards if c["jobId"] not in seen_job_ids]
-                    print(f"Found {len(cards)} job cards ({len(new_cards)} not seen in earlier searches) "
+                    print(f"Found {len(cards)} job cards ({len(new_cards)} not seen before) "
                           f"on page {page_no}.")
                     if not new_cards:
-                        print("Every job here was already found by another search -- dropping this term for today.")
+                        deepest = seen_job_ids.resume_page(role)
+                        if role not in resume_to and deepest >= page_no:
+                            # An earlier run stopped on its budget at page `deepest`:
+                            # skip the pages it already read.
+                            resume_to[role] = deepest
+                            offset[role] = deepest - round_no
+                            print(f"Already read up to page {deepest} earlier -- continuing from page {deepest + 1}.")
+                            continue
+                        if role in resume_to and page_no <= resume_to[role] + 2:
+                            # New postings push older jobs down a page or two.
+                            continue
+                        print("Every job here was already looked at -- nothing new for this term, dropping it for today.")
+                        seen_job_ids.finished(role)
                         active.remove(role)
                         continue
 
                     for card in new_cards:
-                        seen_job_ids.add(card["jobId"])
                         if applied >= max_apply:
                             break
+                        seen_job_ids.add(card["jobId"])
                         label = f"{card.get('title')} @ {card.get('company')}"
 
                         if _job_key(card) in already_applied or card.get("state", "").lower().startswith("applied"):
@@ -1024,6 +1119,9 @@ def run():
                             match = job_match.score_job(card.get("title") or "", jd_text, profile)
                             if not match.ok:
                                 raise SkipJob(match.reason)
+                            pay_ok, pay_reason = job_match.salary_ok(jd_text, profile)
+                            if not pay_ok:
+                                raise SkipJob(pay_reason)
                             tech = find_excluded_tech(jd_text, profile, "tech_exclude_in_description")
                             if tech:
                                 raise SkipJob(f"job requires excluded tech ({tech})")
@@ -1066,7 +1164,9 @@ def run():
                             print(f"Skipped: {label} — {e}")
                             time.sleep(2)
                             continue
-                        except StopRun:
+                        except StopRun as e:
+                            if "budget" in str(e):
+                                seen_job_ids.discard(card["jobId"])  # never opened -- check it next run
                             raise
                         except Exception as e:
                             discard_application(page)
@@ -1081,6 +1181,9 @@ def run():
                             continue
 
                         guard.human_pause(pace)
+                    else:
+                        # Every card on this page was handled -- a later run can skip it.
+                        seen_job_ids.reached_page(role, page_no)
 
         except StopRun as e:
             print(f"STOPPING: {e}")

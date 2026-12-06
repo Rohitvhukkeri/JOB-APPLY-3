@@ -199,6 +199,52 @@ def search_terms(profile) -> list[str]:
     return out
 
 
+# ---------------------------------------------------------------- salary
+
+_NUM = r"(\d+(?:\.\d+)?)"
+# Units that can only mean a yearly salary in lakhs: "15 LPA", "8-14 Lacs PA", "₹12L/yr".
+_LPA = re.compile(_NUM + r"\s*(?:lpa\b|l\.p\.a|l/yr|l per annum|(?:lakhs?|lacs?|lakh)\s*(?:p\.?\s?a\b|per annum|/yr|per year|a year))",
+                  re.I)
+# Bare "lakh(s)/lac(s)" -- also used for "5 lakh users", so it only counts near a salary word.
+_LAKH = re.compile(_NUM + r"\s*(?:lakhs?|lacs?)\b", re.I)
+_SALARY_WORDS = re.compile(r"salary|ctc|package|compensation|pay\b|budget|₹|\binr\b|\brs\.?", re.I)
+# Full rupee amounts: "₹12,00,000", "INR 1500000", "₹ 80,000 per month".
+_RUPEES = re.compile(r"(?:₹|\binr\b|\brs\.?)\s*(\d{1,3}(?:,\d{2,3})+|\d{5,})(?:\.\d+)?(?=(.{0,20}))", re.I)
+
+
+def stated_max_salary_lpa(text: str, salary_field: bool = False) -> float | None:
+    """Highest yearly salary (in LPA) the text states, or None when it states
+    none. `salary_field=True` is for a field that only ever holds the salary
+    (Naukri's card "8-14 Lacs PA"), where a bare "lacs" is safe to read."""
+    if not text:
+        return None
+    found = [float(m.group(1)) for m in _LPA.finditer(text)]
+    for m in _LAKH.finditer(text):
+        if salary_field or _SALARY_WORDS.search(text[max(0, m.start() - 60):m.start()]):
+            found.append(float(m.group(1)))
+    for m in _RUPEES.finditer(text):
+        amount = float(m.group(1).replace(",", ""))
+        if re.search(r"month|/mo\b|\bpm\b|p\.m\.", m.group(2), re.I):
+            amount *= 12
+        if amount >= 100000:  # smaller numbers are stipends / fees, not a yearly CTC
+            found.append(amount / 100000)
+    found = [x for x in found if 0 < x < 500]  # ignore nonsense like "5000 lakh revenue"
+    return max(found) if found else None
+
+
+def salary_ok(text: str, profile, salary_field: bool = False) -> tuple[bool, str]:
+    """False only when the job clearly states a salary whose TOP end is below
+    salary_floor_lpa. Jobs that don't disclose salary always pass -- most
+    don't, and skipping them would throw away most good matches."""
+    floor = profile.data.get("salary_floor_lpa")
+    if not floor:
+        return True, ""
+    top = stated_max_salary_lpa(text, salary_field)
+    if top is not None and top < float(floor):
+        return False, f"salary tops out at {top:g} LPA, below your {float(floor):g} LPA floor"
+    return True, ""
+
+
 def title_relevant(title: str, profile) -> tuple[bool, str]:
     """Cheap pre-check on the card title before opening the job page."""
     t = (title or "").lower()

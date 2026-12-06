@@ -23,10 +23,12 @@ from common.profile import Profile
 from common import guard, llm
 from common import learned_answers
 from common import job_match
+from common.seen_jobs import SeenJobs
 from common.human_input import ask_user
 
 SESSION_FILE = "session_naukri.json"
 LOG_FILE = "applications_log.csv"
+REMOTE_TAG = " (remote)"   # marks a remote_search_terms entry in the search list
 EXTERNAL_FILE = "external_jobs.csv"
 
 STOP_PHRASES = [
@@ -144,7 +146,8 @@ def title_tech_overridable(title: str, naukri_keyskills: bool) -> bool:
     ("Angular + Node developer", "Java + React"), or is a Java full-stack role
     Naukri itself matched to your key skills (those usually mean React)."""
     t = title.lower()
-    if any(_mentions(t, w) for w in STACK_TITLE_WORDS):
+    # "React Native" is mobile, not your React stack -- don't let "react" rescue it.
+    if any(_mentions(t.replace("react native", ""), w) for w in STACK_TITLE_WORDS):
         return True
     return naukri_keyskills and _mentions(t, "java") and re.search(r"full[\s-]?stack", t) is not None
 
@@ -227,6 +230,7 @@ def enumerate_cards(page):
             company: c.querySelector('a.comp-name, .comp-dtls-wrap a')?.innerText.trim(),
             exp: c.querySelector('.expwdth')?.innerText,
             location: c.querySelector('.locWdth')?.innerText,
+            salary: (c.querySelector('.sal-wrap, [class*="srp-rupee"], .sal')?.innerText || '').trim(),
           }))
           .filter(c => c.title && c.href)
     """, default=[]) or []
@@ -975,6 +979,8 @@ def run():
     applied = 0
     already_applied = load_already_applied()
     print(f"{len(already_applied)} jobs already applied to in earlier runs will be skipped.")
+    job_age = profile.catchup_freshness_days("naukri", LOG_FILE, buckets=(1, 3, 7, 15, 30))
+    print(f"Searching jobs posted in the last {job_age} days (covers the gap since your last run).")
     with sync_playwright() as p:
         browser_mode = profile.data.get("browser_mode", "visible")
         if browser_mode == "headless":
@@ -1000,9 +1006,18 @@ def run():
                 pass
 
         context.on("response", _watch_apply_quota)
-        # Shared across searches, so a job found by "React JS" isn't reopened under "Node JS".
-        seen_job_ids = set()
+        # Shared across searches AND across runs (seen_jobs.json), so a job found by
+        # "React JS" isn't reopened under "Node JS", and yesterday's jobs don't eat
+        # today's search budget.
+        seen_job_ids = SeenJobs("naukri")
+        print(f"{len(seen_job_ids)} jobs already looked at in the last few days won't be re-checked.")
         searches = job_match.search_terms(profile)
+        # remote_search_terms: the same term again, but Naukri's "Remote" work-mode
+        # filter instead of search_city -- remote jobs listed under another city.
+        searches += [t + REMOTE_TAG for t in profile.data.get("remote_search_terms") or []
+                     if t + REMOTE_TAG not in searches]
+        if os.environ.get("JOB_APPLY_REMOTE_ONLY"):  # manual re-run: city searches already done today
+            searches = [s for s in searches if s.endswith(REMOTE_TAG)]
         print(f"Searching {len(searches)} terms: {', '.join(searches)}")
 
         # Page 1 of every search, then page 2 of every search, ... -- with results
@@ -1013,26 +1028,42 @@ def run():
         stopped_entirely = False
         search_seen = {role: set() for role in searches}  # end-of-results detection per search
         active = list(searches)
+        # Per-term page offset: a term an earlier run left half-read jumps
+        # straight to the first page it never reached (see SeenJobs.resume_page).
+        offset = {role: 0 for role in searches}
+        resume_to = {}  # term -> deepest page read before, once it has jumped
+        for role in searches:
+            # Re-run on the same day: start at the first page not read yet.
+            today = seen_job_ids.resume_today(role)
+            if today:
+                offset[role], resume_to[role] = today, today
+                print(f"{role}: pages 1-{today} were read earlier today -- starting at page {today + 1}.")
 
-        for page_no in range(1, max_pages + 1):
+        for round_no in range(1, max_pages + 1):
             if stopped_entirely or not active or applied >= profile.stop_after_n_applications:
                 break
 
             for role in list(active):
                 if applied >= profile.stop_after_n_applications:
                     break
-                slug = role.lower().replace(" ", "-")
+                page_no = round_no + offset[role]
+                if page_no > max_pages:
+                    active.remove(role)
+                    continue
+                remote = role.endswith(REMOTE_TAG)
+                slug = role.removesuffix(REMOTE_TAG).lower().replace(" ", "-")
 
                 # Confirmed pattern: Naukri appends "-N" directly to the slug
                 # for page N (page 1 has no suffix), e.g.
                 # azure-data-engineer-jobs-2 for page 2.
                 page_suffix = "" if page_no == 1 else f"-{page_no}"
                 city = (profile.data.get("search_city") or "").strip().lower().replace(" ", "-")
-                city_part = f"-in-{city}" if city else ""
+                city_part = f"-in-{city}" if city and not remote else ""
                 url = (
                     f"https://www.naukri.com/{slug}-jobs{city_part}{page_suffix}"
                     f"?experience={exp_param}"
-                    f"&jobAge={profile.job_freshness_days}{sort_param}"
+                    f"&jobAge={job_age}{sort_param}"
+                    + ("&wfhType=2" if remote else "")  # wfhType=2 = Naukri's "Remote" work mode
                 )
                 print(f"\n--- Searching: {role}, page {page_no} ({url}) ---")
                 if not guard.take("naukri", "searches", profile):
@@ -1062,24 +1093,36 @@ def run():
                 cards = enumerate_cards(page)
                 if not [c for c in cards if c.get("jobId") not in search_seen[role]]:
                     print("No new listings on this page -- treating as the last page for this search.")
+                    seen_job_ids.finished(role)
                     active.remove(role)
                     continue
                 search_seen[role].update(c.get("jobId") for c in cards)
                 new_cards = [c for c in cards if c.get("jobId") not in seen_job_ids]
-                print(f"Found {len(cards)} job cards ({len(new_cards)} not seen in earlier searches) on page {page_no}.")
+                print(f"Found {len(cards)} job cards ({len(new_cards)} not seen before) on page {page_no}.")
                 if not new_cards:
-                    # Results are sorted by date, so a page that only repeats jobs other
-                    # terms already found means this term overlaps them from here on.
-                    # Dropping it saves the daily search budget for terms that still
-                    # surface new jobs (deeper pages of Full Stack / MERN etc.).
-                    print("Every job here was already found by another search -- dropping this term for today.")
+                    # Results are sorted by date, so a page that only repeats jobs already
+                    # looked at (by another term, or an earlier run) means everything
+                    # deeper is older still. Dropping the term saves the daily search
+                    # budget for terms that still surface new jobs.
+                    deepest = seen_job_ids.resume_page(role)
+                    if role not in resume_to and deepest >= page_no:
+                        # An earlier run stopped on its budget at page `deepest`:
+                        # skip the pages it already read.
+                        resume_to[role] = deepest
+                        offset[role] = deepest - round_no
+                        print(f"Already read up to page {deepest} earlier -- continuing from page {deepest + 1}.")
+                        continue
+                    if role in resume_to and page_no <= resume_to[role] + 2:
+                        continue  # new postings push older jobs down a page or two
+                    print("Every job here was already looked at -- nothing new for this term, dropping it for today.")
+                    seen_job_ids.finished(role)
                     active.remove(role)
                     continue
 
                 for card in new_cards:
-                    seen_job_ids.add(card.get("jobId"))
                     if applied >= profile.stop_after_n_applications:
                         break
+                    seen_job_ids.add(card.get("jobId"))
 
                     if _job_key(card) in already_applied:
                         print(f"Skipped: {card.get('title')} @ {card.get('company')} — already applied earlier")
@@ -1089,6 +1132,10 @@ def run():
                     # title, company, experience range) skip right away. The softer
                     # "is this a dev title?" check waits for Naukri's own Keyskills match.
                     ok, reason = passes_filters(card, profile, role, check_title=False)
+                    if ok:
+                        # Salary shown on the card: skip low-paying jobs without spending
+                        # a page view on them.
+                        ok, reason = job_match.salary_ok(card.get("salary") or "", profile, salary_field=True)
                     if not ok:
                         log_row([datetime.now(), "naukri", card.get("title"),
                                   card.get("company"), "skipped", reason])
@@ -1140,6 +1187,12 @@ def run():
                             log_row([datetime.now(), "naukri", card.get("title"),
                                       card.get("company"), "skipped", match.reason])
                             print(f"Skipped: {card.get('title')} @ {card.get('company')} — {match.reason}")
+                            continue
+                        pay_ok, pay_reason = job_match.salary_ok(description or jd_text, profile)
+                        if not pay_ok:
+                            log_row([datetime.now(), "naukri", card.get("title"),
+                                      card.get("company"), "skipped", pay_reason])
+                            print(f"Skipped: {card.get('title')} @ {card.get('company')} — {pay_reason}")
                             continue
                         # Naukri's Keyskills tick overrules the excluded-tech list. Otherwise,
                         # when our key-skills match decides, an "Angular" mention in the
@@ -1229,6 +1282,8 @@ def run():
                         continue
 
                     except StopRun as e:
+                        if "budget" in str(e):
+                            seen_job_ids.discard(card.get("jobId"))  # never opened -- check it next run
                         print(f"STOPPING: {e}")
                         log_row([datetime.now(), "naukri", card.get("title"),
                                   card.get("company"), "stopped", str(e)])
@@ -1251,6 +1306,9 @@ def run():
                         continue
 
                     guard.human_pause(profile.pace_seconds_between_actions)
+                else:
+                    # Every card on this page was handled -- a later run can skip it.
+                    seen_job_ids.reached_page(role, page_no)
 
                 if stopped_entirely:
                     break

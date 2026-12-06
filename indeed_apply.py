@@ -102,6 +102,9 @@ def easy_apply_cards(page) -> list[dict]:
     return safe_evaluate(page, """
         () => [...document.querySelectorAll('.job_seen_beacon')].map(c => {
             const a = c.querySelector('a[data-jk]');
+            // Hidden cards (decoys a person never sees) can't be clicked -- skip them.
+            const r = a?.getBoundingClientRect();
+            if (!a || !a.offsetParent || !r.width || !r.height) return {jk: ''};
             return {
                 jk: a?.getAttribute('data-jk') || '',
                 title: (a?.innerText || c.querySelector('h2')?.innerText || '').trim(),
@@ -117,7 +120,7 @@ def easy_apply_cards(page) -> list[dict]:
 def read_pane(page, jk: str) -> tuple[str, str | None]:
     """Clicks the job in the results (like a person) and returns its
     description and the Indeed Apply link from the side pane."""
-    page.locator(f'a[data-jk="{jk}"]').first.click()
+    page.locator(f'a[data-jk="{jk}"]').first.click(timeout=10000)
     time.sleep(4)
     data = safe_evaluate(page, """
         () => {
@@ -184,7 +187,11 @@ def run():
                             continue
                         if not guard.take("indeed", "views", profile):
                             raise StopRun("today's Indeed job-view budget is used up (safety: in profile.yaml)")
-                        desc, apply_url = read_pane(page, card["jk"])
+                        try:
+                            desc, apply_url = read_pane(page, card["jk"])
+                        except PWTimeout:
+                            print(f"Skipped: {label} — job card didn't respond to a click")
+                            continue
                         check_blocked(page)
                         match = job_match.score_job(card["title"], desc, profile)
                         if not match.ok:
@@ -219,7 +226,10 @@ def run():
                     ctx.pages[0].wait_for_event("close", timeout=0)
             except Exception:
                 pass
-        ctx.close()
+        try:
+            ctx.close()
+        except Exception:
+            pass  # you already closed Chrome
     print(f"\nDone. {opened} Indeed applications opened for you this run. See {OPENED_FILE}.")
 
 

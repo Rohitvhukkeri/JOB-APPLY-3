@@ -22,6 +22,8 @@ echo --- LinkedIn Easy Apply --- >> daily_log.txt
 "%PY%" linkedin_apply.py < NUL >> daily_log.txt 2>&1
 echo --- LinkedIn hiring-post mailer --- >> daily_log.txt
 "%PY%" linkedin_post_mailer.py < NUL >> daily_log.txt 2>&1
+echo --- LinkedIn connection requests to HR / recruiters --- >> daily_log.txt
+"%PY%" linkedin_connect.py --hr < NUL >> daily_log.txt 2>&1
 echo --- Jobs to finish by hand --- >> daily_log.txt
 "%PY%" manual_todo.py >> daily_log.txt 2>&1
 echo --- finished %time% --- >> daily_log.txt

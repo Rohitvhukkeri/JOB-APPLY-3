@@ -25,3 +25,4 @@ guard_state.json
 browser_profiles/
 indeed_opened.csv
 todo_manual.csv
+seen_jobs.json

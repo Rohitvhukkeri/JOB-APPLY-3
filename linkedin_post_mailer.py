@@ -120,7 +120,13 @@ class SafeDict(dict):
 
 
 def outreach_settings(profile: Profile) -> dict:
-    return {**DEFAULTS, **(profile.data.get("outreach") or {})}
+    cfg = {**DEFAULTS, **(profile.data.get("outreach") or {})}
+    # One-off focused pass without editing profile.yaml, e.g.
+    #   OUTREACH_ROLES="MERN stack developer;MERN developer"
+    roles = [r.strip() for r in os.environ.get("OUTREACH_ROLES", "").split(";") if r.strip()]
+    if roles:
+        cfg["search_roles"] = roles
+    return cfg
 
 
 def load_env():
