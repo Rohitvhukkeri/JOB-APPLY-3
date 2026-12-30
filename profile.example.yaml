@@ -148,13 +148,15 @@ work_history_narrative: |
   Describe your work history here: employers, dates, titles, projects and
   achievements. Every free-text answer is drafted only from facts in this file.
 
-company_exclude: ["Accenture"]   # never apply / email (Naukri, LinkedIn, mailer)
+company_exclude: ["Accenture", "Procucev Enterprise Solutions Pvt. Ltd."]   # never apply / email (Naukri, LinkedIn, Indeed, mailer)
 company_include_only: []
 
 seniority_floor_years: 2
 seniority_ceiling_years: 7
 job_freshness_days: 3
 
+# Skip a job only when it STATES a salary whose top end is below this (in LPA).
+# Jobs that do not disclose salary are never skipped. null = no salary check.
 salary_floor_lpa: null
 
 stop_after_n_applications: 300

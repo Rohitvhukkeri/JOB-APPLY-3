@@ -20,13 +20,30 @@ from pathlib import Path
 from playwright.sync_api import sync_playwright, TimeoutError as PWTimeout
 
 from common.profile import Profile
-from common import llm
+from common import guard, llm
 from common import learned_answers
 from common import job_match
+from common.seen_jobs import SeenJobs
 from common.human_input import ask_user
 
 SESSION_FILE = "session_naukri.json"
 LOG_FILE = "applications_log.csv"
+REMOTE_TAG = " (remote)"   # marks a remote_search_terms entry in the search list
+CITY_TAG = " @"            # "React JS Developer @pune" = the same search in another city (search_cities)
+
+
+def split_city(role: str) -> tuple[str, str | None]:
+    """'React JS Developer @pune' -> ('React JS Developer', 'pune'); no tag -> (role, None)."""
+    if CITY_TAG in role:
+        base, city = role.rsplit(CITY_TAG, 1)
+        return base, city.strip() or None
+    return role, None
+
+
+def search_cities(profile) -> list[str]:
+    """search_cities from profile.yaml, falling back to the single search_city."""
+    cities = profile.data.get("search_cities") or [profile.data.get("search_city") or ""]
+    return [c.strip().lower().replace(" ", "-") for c in cities if c and c.strip()]
 EXTERNAL_FILE = "external_jobs.csv"
 
 STOP_PHRASES = [
@@ -62,7 +79,10 @@ TRIGGER_PHRASES = {
     "notice_period": ["notice period"],
     "current_ctc": ["current ctc", "current salary", "current compensation", "present ctc", "present salary",
                     "cctc", "last drawn"],
-    "expected_ctc": ["expected ctc", "expected salary", "expected compensation", "ectc"],
+    # "excepted" / "expecting" are common recruiter typos and variants of "expected".
+    "expected_ctc": ["expected ctc", "expected salary", "expected compensation", "ectc", "excepted ctc",
+                     "excepted salary", "expecting ctc", "expecting salary", "salary expectation",
+                     "ctc expectation", "desired ctc", "desired salary", "expected package"],
     "current_city": ["current city", "current location", "which city", "current place"],
     "relocate": ["relocate", "relocation", "willing to move"],
     "night_shift": ["night shift"],
@@ -132,7 +152,24 @@ def read_naukri_match(page) -> dict[str, bool]:
     """, default={}) or {}
 
 
-def passes_filters(card: dict, profile: Profile, role: str, check_title: bool = True) -> tuple[bool, str]:
+STACK_TITLE_WORDS = ["react", "reactjs", "react.js", "node", "nodejs", "node.js", "next.js", "nextjs",
+                     "mern", "javascript", "express", "mongodb", "typescript"]
+
+
+def title_tech_overridable(title: str, naukri_keyskills: bool) -> bool:
+    """A title naming excluded tech still counts when it also names your stack
+    ("Angular + Node developer", "Java + React"), or is a Java full-stack role
+    Naukri itself matched to your key skills (those usually mean React)."""
+    t = title.lower()
+    # "React Native" is mobile, not your React stack -- don't let "react" rescue it.
+    if any(_mentions(t.replace("react native", ""), w) for w in STACK_TITLE_WORDS):
+        return True
+    return naukri_keyskills and _mentions(t, "java") and re.search(r"full[\s-]?stack", t) is not None
+
+
+def passes_filters(card: dict, profile: Profile, role: str, check_title: bool = True,
+                   title_tech_ok: bool = False) -> tuple[bool, str]:
+    role = split_city(role.removesuffix(REMOTE_TAG))[0]  # "X @pune (remote)" -> "X" for keyword lookup
     title = (card.get("title") or "").lower()
     company = (card.get("company") or "").lower()
 
@@ -140,7 +177,9 @@ def passes_filters(card: dict, profile: Profile, role: str, check_title: bool = 
     if not ok:
         return False, reason
 
-    tech = find_excluded_tech(title, profile)
+    # Excluded tech in the title is a title check too: with check_title=False the
+    # caller decides once the job page is open (see title_tech_overridable).
+    tech = find_excluded_tech(title, profile) if check_title and not title_tech_ok else None
     if tech:
         return False, f"title mentions excluded tech ({tech})"
 
@@ -207,6 +246,7 @@ def enumerate_cards(page):
             company: c.querySelector('a.comp-name, .comp-dtls-wrap a')?.innerText.trim(),
             exp: c.querySelector('.expwdth')?.innerText,
             location: c.querySelector('.locWdth')?.innerText,
+            salary: (c.querySelector('.sal-wrap, [class*="srp-rupee"], .sal')?.innerText || '').trim(),
           }))
           .filter(c => c.title && c.href)
     """, default=[]) or []
@@ -214,7 +254,24 @@ def enumerate_cards(page):
 
 def read_key_skills(page) -> str:
     """Key-skill chips plus the job description text from the detail page,
-    used to catch jobs whose title looks fine but whose stack doesn't."""
+    used to catch jobs whose title looks fine but whose stack doesn't.
+    Waits for the description to render: read too early, a matching job is
+    skipped as "doesn't name your core stack (none)"."""
+    try:
+        page.wait_for_selector('[class*="job-desc"], [class*="JDC"], section[class*="dang-inner-html"]',
+                               timeout=10000)
+    except PWTimeout:
+        pass
+    text = ""
+    for _ in range(3):
+        text = _read_key_skills_once(page)
+        if len(text.partition(" || ")[2].strip()) >= 300:
+            break
+        page.wait_for_timeout(1500)
+    return text
+
+
+def _read_key_skills_once(page) -> str:
     return safe_evaluate(page, """
         () => {
             const chips = Array.from(document.querySelectorAll(
@@ -488,6 +545,17 @@ def _auto_decide_option(question: str, options: list[dict], profile: Profile) ->
     else:
         relocate_answer = "Yes" if profile.data.get("relocate_cities") else "No"
 
+    employed = profile.data.get("currently_employed", bool(profile.data.get("current_employer")))
+    if "employment status" in lower_q:
+        serving_notice = bool(profile.data.get("notice_period_days"))
+        for o in options:
+            label = o["label"].strip().lower()
+            says_not_employed = "unemployed" in label or "not employed" in label or "not currently employed" in label
+            if not employed and says_not_employed:
+                return o
+            if employed and not says_not_employed and "employed" in label and ("notice" in label) == serving_notice:
+                return o
+
     rules = [
         (["relocate", "relocation", "willing to move", "residing in"], relocate_answer),
         (["night shift"], "Yes" if profile.data.get("night_shift_ok") else "No"),
@@ -575,6 +643,14 @@ def _ai_or_default_option(question: str, options: list[dict], profile: Profile, 
     return _default_option(options)
 
 
+def _ai_strict_option(question: str, options: list[dict], profile: Profile, job_context: str) -> dict | None:
+    """AI pick that answers only when the profile clearly covers the question;
+    None means ask you (or skip the job when nobody's at the terminal)."""
+    real = [o for o in options if o["label"].strip().lower() not in _SKIP_LIKE] or options
+    idx = llm.choose_option(question, [o["label"] for o in real], profile.data, job_context, strict=True)
+    return real[idx] if idx is not None else None
+
+
 def _handle_options_question(page, question: str, profile: Profile, timeout_s: int,
                              job_context: str = "") -> bool:
     """Returns True if handled (clicked something), raises SkipJob otherwise."""
@@ -602,6 +678,13 @@ def _handle_options_question(page, question: str, profile: Profile, timeout_s: i
         _click_option(page, pick["idx"])
         learned_answers.save_answer(question, pick["label"])
         print(f"  (picked '{pick['label']}' for: {question[:80]})")
+        return True
+
+    pick = _ai_strict_option(question, options, profile, job_context)
+    if pick:
+        _click_option(page, pick["idx"])
+        learned_answers.save_answer(question, pick["label"])
+        print(f"  (AI picked '{pick['label']}' from your profile for: {question[:80]})")
         return True
 
     options_text = "\n".join(f"  {o['idx']}: {o['label']}" for o in options)
@@ -886,8 +969,23 @@ def _fill_freetext(page, text: str):
     """, arg=text)
 
 
+# Warnings that mean "this account looks like a bot" -- cool down for a day.
+_BLOCK_WORDS = ("captcha", "unusual", "verify you are human", "too many requests", "blocked", "reduce")
+
+
+def _cool_down(reason: str):
+    """Pauses Naukri automation after a stop: until tomorrow for the daily
+    apply cap, 24h for block / CAPTCHA warnings, nothing for our own budget."""
+    r = reason.lower()
+    if "quota" in r or "daily limit" in r or "maximum number" in r:
+        guard.pause_until_tomorrow("naukri", "daily apply limit reached")
+    elif any(w in r for w in _BLOCK_WORDS):
+        guard.pause("naukri", reason[:120])
+
+
 def run():
     profile = Profile.load()
+    guard.refuse_if_paused("naukri")
     if not Path(SESSION_FILE).exists():
         raise SystemExit(f"{SESSION_FILE} not found. Run: python login_capture.py naukri")
 
@@ -897,16 +995,10 @@ def run():
     applied = 0
     already_applied = load_already_applied()
     print(f"{len(already_applied)} jobs already applied to in earlier runs will be skipped.")
+    job_age = profile.catchup_freshness_days("naukri", LOG_FILE, buckets=(1, 3, 7, 15, 30))
+    print(f"Searching jobs posted in the last {job_age} days (covers the gap since your last run).")
     with sync_playwright() as p:
         browser_mode = profile.data.get("browser_mode", "visible")
-        if browser_mode == "headless":
-            browser = p.chromium.launch(headless=True, slow_mo=150)
-        elif browser_mode == "minimized":
-            browser = p.chromium.launch(headless=False, slow_mo=150, args=["--start-minimized"])
-        else:
-            browser = p.chromium.launch(headless=False, slow_mo=150)
-        context = browser.new_context(storage_state=SESSION_FILE)
-        page = context.new_page()
         external_opened = 0
 
         # Naukri caps applications per day. When the cap is hit, the Apply click
@@ -921,66 +1013,188 @@ def run():
             except Exception:
                 pass
 
-        context.on("response", _watch_apply_quota)
-        # Shared across searches, so a job found by "React JS" isn't reopened under "Node JS".
-        seen_job_ids = set()
+        def open_session():
+            if browser_mode == "headless":
+                b = p.chromium.launch(headless=True, slow_mo=150)
+            elif browser_mode == "minimized":
+                b = p.chromium.launch(headless=False, slow_mo=150, args=["--start-minimized"])
+            else:
+                b = p.chromium.launch(headless=False, slow_mo=150)
+            c = b.new_context(storage_state=SESSION_FILE)
+            c.on("response", _watch_apply_quota)
+            return b, c, c.new_page()
+
+        browser, context, page = open_session()
+        # A crashed/closed browser used to fail every remaining search one by one.
+        # Now it is reopened (a couple of times per run) and the search retried.
+        reopens_left = 2
+
+        def recover_page():
+            """Returns a usable (browser, context, page), reopening what died; None if out of retries."""
+            nonlocal reopens_left
+            try:
+                if browser.is_connected() and not page.is_closed():
+                    return browser, context, page
+                if browser.is_connected():
+                    return browser, context, context.new_page()
+            except Exception:
+                pass
+            if reopens_left <= 0:
+                return None
+            reopens_left -= 1
+            print("  (browser was closed or crashed -- reopening it)")
+            try:
+                browser.close()
+            except Exception:
+                pass
+            return open_session()
+        # Shared across searches AND across runs (seen_jobs.json), so a job found by
+        # "React JS" isn't reopened under "Node JS", and yesterday's jobs don't eat
+        # today's search budget.
+        seen_job_ids = SeenJobs("naukri")
+        print(f"{len(seen_job_ids)} jobs already looked at in the last few days won't be re-checked.")
         searches = job_match.search_terms(profile)
+        # search_cities: every term again for each extra city (first city = untagged).
+        searches += [t + CITY_TAG + c for c in search_cities(profile)[1:]
+                     for t in job_match.search_terms(profile)]
+        # remote_search_terms: the same term again, but Naukri's "Remote" work-mode
+        # filter instead of search_city -- remote jobs listed under another city.
+        searches += [t + REMOTE_TAG for t in profile.data.get("remote_search_terms") or []
+                     if t + REMOTE_TAG not in searches]
+        if os.environ.get("JOB_APPLY_REMOTE_ONLY"):  # manual re-run: city searches already done today
+            searches = [s for s in searches if s.endswith(REMOTE_TAG)]
         print(f"Searching {len(searches)} terms: {', '.join(searches)}")
 
+        # Page 1 of every search, then page 2 of every search, ... -- with results
+        # sorted by date, the newest jobs across ALL your titles and skills come
+        # first instead of waiting behind every page of the first search.
+        exp_param = int(profile.total_experience_years)
+        sort_param = "&sort=f" if profile.data.get("sort_by_date", True) else ""  # f = Naukri's "Date" sort
+        stopped_entirely = False
+        search_seen = {role: set() for role in searches}  # end-of-results detection per search
+        active = list(searches)
+        # Per-term page offset: a term an earlier run left half-read jumps
+        # straight to the first page it never reached (see SeenJobs.resume_page).
+        offset = {role: 0 for role in searches}
+        resume_to = {}  # term -> deepest page read before, once it has jumped
         for role in searches:
-            if applied >= profile.stop_after_n_applications:
+            # Re-run on the same day: start at the first page not read yet.
+            today = seen_job_ids.resume_today(role)
+            if today:
+                offset[role], resume_to[role] = today, today
+                print(f"{role}: pages 1-{today} were read earlier today -- starting at page {today + 1}.")
+
+        for round_no in range(1, max_pages + 1):
+            if stopped_entirely or not active or applied >= profile.stop_after_n_applications:
                 break
 
-            slug = role.lower().replace(" ", "-")
-            exp_param = int(profile.total_experience_years)
-            stopped_entirely = False
-            search_seen = set()  # end-of-results detection for THIS search only
-
-            for page_no in range(1, max_pages + 1):
+            for role in list(active):
                 if applied >= profile.stop_after_n_applications:
                     break
+                page_no = round_no + offset[role]
+                if page_no > max_pages:
+                    active.remove(role)
+                    continue
+                remote = role.endswith(REMOTE_TAG)
+                base_role, tagged_city = split_city(role.removesuffix(REMOTE_TAG))
+                slug = base_role.lower().replace(" ", "-")
 
                 # Confirmed pattern: Naukri appends "-N" directly to the slug
                 # for page N (page 1 has no suffix), e.g.
                 # azure-data-engineer-jobs-2 for page 2.
                 page_suffix = "" if page_no == 1 else f"-{page_no}"
-                city = (profile.data.get("search_city") or "").strip().lower().replace(" ", "-")
-                city_part = f"-in-{city}" if city else ""
+                city = tagged_city or (search_cities(profile) or [""])[0]
+                city_part = f"-in-{city}" if city and not remote else ""
                 url = (
                     f"https://www.naukri.com/{slug}-jobs{city_part}{page_suffix}"
                     f"?experience={exp_param}"
-                    f"&jobAge={profile.job_freshness_days}"
+                    f"&jobAge={job_age}{sort_param}"
+                    + ("&wfhType=2" if remote else "")  # wfhType=2 = Naukri's "Remote" work mode
                 )
                 print(f"\n--- Searching: {role}, page {page_no} ({url}) ---")
-                try:
-                    page.goto(url)
-                    page.wait_for_selector('.srp-jobtuple-wrapper[data-job-id]', timeout=10000)
-                except PWTimeout:
-                    pass
-                except Exception as e:
-                    print(f"  (navigation error, treating as end of results for this role: {e})")
+                if not guard.take("naukri", "searches", profile):
+                    print("STOPPING: today's search budget is used up (safety: in profile.yaml) -- "
+                          "continuing tomorrow keeps the account looking human.")
+                    stopped_entirely = True
                     break
+                # Up to 3 tries: a slow load or a crashed browser no longer drops the search.
+                nav_error = None
+                for attempt in range(3):
+                    nav_error = None
+                    try:
+                        page.goto(url, timeout=45000)
+                    except Exception as e:
+                        nav_error = e
+                        print(f"  (search page didn't load, try {attempt + 1}/3: {str(e).splitlines()[0]})")
+                        fresh = recover_page()
+                        if fresh is None:
+                            break
+                        browser, context, page = fresh
+                        time.sleep(5 * (attempt + 1))
+                        continue
+                    try:
+                        page.wait_for_selector('.srp-jobtuple-wrapper[data-job-id]', timeout=15000)
+                    except PWTimeout:
+                        pass  # genuinely no results, or a stop page -- checked below
+                    except Exception as e:
+                        nav_error = e
+                        fresh = recover_page()
+                        if fresh is None:
+                            break
+                        browser, context, page = fresh
+                        continue
+                    break
+                if nav_error is not None:
+                    if recover_page() is None:
+                        print("STOPPING: the browser keeps closing -- ending this run.")
+                        stopped_entirely = True
+                        break
+                    print(f"  (couldn't load this search after 3 tries, will retry it next run: {nav_error})")
+                    active.remove(role)
+                    continue
                 time.sleep(1)
 
                 stop = page_has_stop_signal(page)
                 if stop:
                     print(f"STOPPING: {stop}")
                     log_row([datetime.now(), "naukri", "-", "-", "stopped", stop])
+                    _cool_down(stop)
                     stopped_entirely = True
                     break
 
                 cards = enumerate_cards(page)
-                if not [c for c in cards if c.get("jobId") not in search_seen]:
+                if not [c for c in cards if c.get("jobId") not in search_seen[role]]:
                     print("No new listings on this page -- treating as the last page for this search.")
-                    break
-                search_seen.update(c.get("jobId") for c in cards)
+                    seen_job_ids.finished(role)
+                    active.remove(role)
+                    continue
+                search_seen[role].update(c.get("jobId") for c in cards)
                 new_cards = [c for c in cards if c.get("jobId") not in seen_job_ids]
-                print(f"Found {len(cards)} job cards ({len(new_cards)} not seen in earlier searches) on page {page_no}.")
+                print(f"Found {len(cards)} job cards ({len(new_cards)} not seen before) on page {page_no}.")
+                if not new_cards:
+                    # Results are sorted by date, so a page that only repeats jobs already
+                    # looked at (by another term, or an earlier run) means everything
+                    # deeper is older still. Dropping the term saves the daily search
+                    # budget for terms that still surface new jobs.
+                    deepest = seen_job_ids.resume_page(role)
+                    if role not in resume_to and deepest >= page_no:
+                        # An earlier run stopped on its budget at page `deepest`:
+                        # skip the pages it already read.
+                        resume_to[role] = deepest
+                        offset[role] = deepest - round_no
+                        print(f"Already read up to page {deepest} earlier -- continuing from page {deepest + 1}.")
+                        continue
+                    if role in resume_to and page_no <= resume_to[role] + 2:
+                        continue  # new postings push older jobs down a page or two
+                    print("Every job here was already looked at -- nothing new for this term, dropping it for today.")
+                    seen_job_ids.finished(role)
+                    active.remove(role)
+                    continue
 
                 for card in new_cards:
-                    seen_job_ids.add(card.get("jobId"))
                     if applied >= profile.stop_after_n_applications:
                         break
+                    seen_job_ids.add(card.get("jobId"))
 
                     if _job_key(card) in already_applied:
                         print(f"Skipped: {card.get('title')} @ {card.get('company')} — already applied earlier")
@@ -990,14 +1204,28 @@ def run():
                     # title, company, experience range) skip right away. The softer
                     # "is this a dev title?" check waits for Naukri's own Keyskills match.
                     ok, reason = passes_filters(card, profile, role, check_title=False)
+                    if ok:
+                        # Salary shown on the card: skip low-paying jobs without spending
+                        # a page view on them.
+                        ok, reason = job_match.salary_ok(card.get("salary") or "", profile, salary_field=True)
                     if not ok:
                         log_row([datetime.now(), "naukri", card.get("title"),
                                   card.get("company"), "skipped", reason])
                         print(f"Skipped: {card.get('title')} @ {card.get('company')} — {reason}")
                         continue
-                    title_ok, title_reason = passes_filters(card, profile, role)
+                    # Other-stack titles that can't be rescued even by Naukri's tick skip
+                    # here, without opening the job page.
+                    title_tech = find_excluded_tech((card.get("title") or "").lower(), profile)
+                    if title_tech and not title_tech_overridable(card.get("title") or "", True):
+                        reason = f"title mentions excluded tech ({title_tech})"
+                        log_row([datetime.now(), "naukri", card.get("title"),
+                                  card.get("company"), "skipped", reason])
+                        print(f"Skipped: {card.get('title')} @ {card.get('company')} — {reason}")
+                        continue
 
                     try:
+                        if not guard.take("naukri", "views", profile):
+                            raise StopRun("today's job-page budget is used up (safety: in profile.yaml)")
                         page.goto(card["href"])
                         time.sleep(2)
 
@@ -1011,27 +1239,40 @@ def run():
                         match = job_match.score_job(card.get("title") or "", description or jd_text, profile,
                                                     key_skills=key_skills)
                         # Naukri's own "Job match score": a green Keyskills tick means Naukri
-                        # matched this job's key skills to YOUR profile -- then apply (or open
-                        # the company site) instead of second-guessing it.
+                        # matched at least some of this job's key skills to YOUR profile.
                         naukri_says = read_naukri_match(page)
                         naukri_keyskills = naukri_says.get("keyskills") is True
                         why = ("Naukri Keyskills match ✓ | " if naukri_keyskills else "") + match.summary()
-                        if not naukri_keyskills:
-                            if not title_ok:
-                                log_row([datetime.now(), "naukri", card.get("title"),
-                                          card.get("company"), "skipped", title_reason])
-                                print(f"Skipped: {card.get('title')} @ {card.get('company')} — {title_reason}")
-                                continue
-                            if not match.ok:
-                                log_row([datetime.now(), "naukri", card.get("title"),
-                                          card.get("company"), "skipped", match.reason])
-                                print(f"Skipped: {card.get('title')} @ {card.get('company')} — {match.reason}")
-                                continue
-                        # When the Key Skills match, they decide: an "Angular" mention in the
+                        # Your resume match and a developer title are always required --
+                        # Naukri's tick is loose (one shared skill like "CI/CD" earns it), so
+                        # it only rescues Java full-stack titles and the description's
+                        # excluded-tech list for jobs that already match your skills.
+                        title_ok, title_reason = passes_filters(
+                            card, profile, role,
+                            title_tech_ok=title_tech_overridable(card.get("title") or "", naukri_keyskills))
+                        if not title_ok:
+                            log_row([datetime.now(), "naukri", card.get("title"),
+                                      card.get("company"), "skipped", title_reason])
+                            print(f"Skipped: {card.get('title')} @ {card.get('company')} — {title_reason}")
+                            continue
+                        if not match.ok:
+                            log_row([datetime.now(), "naukri", card.get("title"),
+                                      card.get("company"), "skipped", match.reason])
+                            print(f"Skipped: {card.get('title')} @ {card.get('company')} — {match.reason}")
+                            continue
+                        pay_ok, pay_reason = job_match.salary_ok(description or jd_text, profile)
+                        if not pay_ok:
+                            log_row([datetime.now(), "naukri", card.get("title"),
+                                      card.get("company"), "skipped", pay_reason])
+                            print(f"Skipped: {card.get('title')} @ {card.get('company')} — {pay_reason}")
+                            continue
+                        # Naukri's Keyskills tick overrules the excluded-tech list. Otherwise,
+                        # when our key-skills match decides, an "Angular" mention in the
                         # description ("React or Angular") only skips the job if the Key
                         # Skills themselves name it.
-                        tech_source = chips_text if (naukri_keyskills or match.source == "key skills") else jd_text
-                        tech = find_excluded_tech(tech_source, profile, "tech_exclude_in_description")
+                        tech_source = chips_text if match.source == "key skills" else jd_text
+                        tech = (None if naukri_keyskills
+                                else find_excluded_tech(tech_source, profile, "tech_exclude_in_description"))
                         if tech:
                             log_row([datetime.now(), "naukri", card.get("title"),
                                       card.get("company"), "skipped", f"job requires excluded tech ({tech})"])
@@ -1113,9 +1354,12 @@ def run():
                         continue
 
                     except StopRun as e:
+                        if "budget" in str(e):
+                            seen_job_ids.discard(card.get("jobId"))  # never opened -- check it next run
                         print(f"STOPPING: {e}")
                         log_row([datetime.now(), "naukri", card.get("title"),
                                   card.get("company"), "stopped", str(e)])
+                        _cool_down(str(e))
                         browser.close()
                         return
 
@@ -1126,14 +1370,18 @@ def run():
                         log_row([datetime.now(), "naukri", card.get("title"),
                                   card.get("company"), "skipped", f"unexpected error: {e}"])
                         print(f"Skipped (unexpected error): {card.get('title')} @ {card.get('company')} — {e}")
-                        try:
-                            if page.is_closed():
-                                page = context.new_page()  # recover instead of failing every later job
-                        except Exception:
-                            pass
+                        fresh = recover_page()  # recover instead of failing every later job
+                        if fresh is None:
+                            print("STOPPING: the browser keeps closing -- ending this run.")
+                            stopped_entirely = True
+                            break
+                        browser, context, page = fresh
                         continue
 
-                    time.sleep(profile.pace_seconds_between_actions)
+                    guard.human_pause(profile.pace_seconds_between_actions)
+                else:
+                    # Every card on this page was handled -- a later run can skip it.
+                    seen_job_ids.reached_page(role, page_no)
 
                 if stopped_entirely:
                     break
