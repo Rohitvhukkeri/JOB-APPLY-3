@@ -40,7 +40,7 @@ from common.seen_jobs import SeenJobs
 from common.human_input import ask_user
 # Shared, side-effect-free helpers from the Naukri flow (imported, not modified).
 from naukri_apply import (
-    LOG_FILE, REMOTE_TAG, TRIGGER_PHRASES, StopRun, SkipJob,
+    LOG_FILE, REMOTE_TAG, CITY_TAG, split_city, TRIGGER_PHRASES, StopRun, SkipJob,
     log_row, load_already_applied, _job_key, _mentions, find_excluded_tech,
     passes_filters, safe_evaluate, _save_debug_screenshot, _auto_decide_option,
     _default_option, _ai_strict_option, _SKIP_LIKE, _is_sensitive_field, _personal_detail, _fallback_text,
@@ -213,8 +213,12 @@ def page_has_stop_signal(page) -> str | None:
 
 def search_url(role: str, profile: Profile, cfg: dict, page_no: int) -> str:
     remote = role.endswith(REMOTE_TAG)
-    params = {"keywords": role.removesuffix(REMOTE_TAG), "f_AL": "true", "sortBy": "DD"}
-    if remote:
+    keywords, extra_city = split_city(role.removesuffix(REMOTE_TAG))
+    params = {"keywords": keywords, "f_AL": "true", "sortBy": "DD"}
+    if extra_city and not remote:
+        # extra_search_locations: {"pune": "Pune, Maharashtra, India", ...}
+        params["location"] = (cfg.get("extra_search_locations") or {}).get(extra_city, extra_city)
+    elif remote:
         # Remote work type (f_WT=2) anywhere in the country, not just your city.
         params["f_WT"] = "2"
         if cfg.get("remote_search_location"):
@@ -981,13 +985,41 @@ def run():
 
     with sync_playwright() as p:
         browser_mode = cfg.get("browser_mode") or profile.data.get("browser_mode", "visible")
-        if browser_mode == "headless":
-            browser = p.chromium.launch(headless=True, slow_mo=150)
-        elif browser_mode == "minimized":
-            browser = p.chromium.launch(headless=False, slow_mo=150, args=["--start-minimized"])
-        else:
-            browser = p.chromium.launch(headless=False, slow_mo=150)
+
+        def launch():
+            if browser_mode == "headless":
+                return p.chromium.launch(headless=True, slow_mo=150)
+            if browser_mode == "minimized":
+                return p.chromium.launch(headless=False, slow_mo=150, args=["--start-minimized"])
+            return p.chromium.launch(headless=False, slow_mo=150)
+
+        browser = launch()
         context, page = open_logged_in_context(browser)
+        # A crashed/closed browser used to fail every remaining search one by one.
+        # Now it is reopened (a couple of times per run) and the search retried.
+        reopens_left = 2
+
+        def recover_page():
+            """Returns a usable (browser, context, page), reopening what died; None if out of retries."""
+            nonlocal reopens_left
+            try:
+                if browser.is_connected() and not page.is_closed():
+                    return browser, context, page
+                if browser.is_connected():
+                    return browser, context, context.new_page()
+            except Exception:
+                pass
+            if reopens_left <= 0:
+                return None
+            reopens_left -= 1
+            print("  (browser was closed or crashed -- reopening it)")
+            try:
+                browser.close()
+            except Exception:
+                pass
+            b = launch()
+            c, pg = open_logged_in_context(b)
+            return b, c, pg
         # Shared across searches AND across runs (seen_jobs.json), so a job found by
         # "React JS" isn't reopened under "Node JS", and yesterday's jobs don't eat
         # today's search budget.
@@ -997,7 +1029,10 @@ def run():
         # Remote searches go right after the first few city searches, so they
         # still get a turn before the day's search budget runs out.
         remote = [t + REMOTE_TAG for t in cfg.get("remote_search_terms") or []]
-        searches = searches[:3] + remote + searches[3:]
+        # Extra cities (extra_search_locations) for the top roles, after the remote ones.
+        extra = [t + CITY_TAG + c for c in (cfg.get("extra_search_locations") or {})
+                 for t in (cfg.get("extra_city_search_terms") or searches[:3])]
+        searches = searches[:3] + remote + extra + searches[3:]
         if os.environ.get("JOB_APPLY_REMOTE_ONLY"):  # manual re-run: city searches already done today
             searches = remote
         print(f"Searching {len(searches)} terms: {', '.join(searches)}")
@@ -1042,15 +1077,39 @@ def run():
                         raise StopRun("today's LinkedIn search budget is used up (safety: in profile.yaml)")
                     url = search_url(role, profile, cfg, page_no)
                     print(f"\n--- LinkedIn: {role}, page {page_no} ({url}) ---")
-                    try:
-                        page.goto(url, wait_until="domcontentloaded")
-                        page.wait_for_selector('li[data-occludable-job-id], [data-job-id], '
-                                               '.jobs-search-no-results-banner, ' + NEW_CARD_SELECTOR,
-                                               timeout=15000)
-                    except PWTimeout:
-                        pass
-                    except Exception as e:
-                        print(f"  (navigation error, moving to the next role: {e})")
+                    # Up to 3 tries: a slow load or a crashed browser no longer drops the search.
+                    nav_error = None
+                    for attempt in range(3):
+                        nav_error = None
+                        try:
+                            page.goto(url, wait_until="domcontentloaded", timeout=45000)
+                        except Exception as e:
+                            nav_error = e
+                            print(f"  (search page didn't load, try {attempt + 1}/3: {str(e).splitlines()[0]})")
+                            fresh = recover_page()
+                            if fresh is None:
+                                break
+                            browser, context, page = fresh
+                            time.sleep(5 * (attempt + 1))
+                            continue
+                        try:
+                            page.wait_for_selector('li[data-occludable-job-id], [data-job-id], '
+                                                   '.jobs-search-no-results-banner, ' + NEW_CARD_SELECTOR,
+                                                   timeout=20000)
+                        except PWTimeout:
+                            pass  # no results, or a stop page -- checked below
+                        except Exception as e:
+                            nav_error = e
+                            fresh = recover_page()
+                            if fresh is None:
+                                break
+                            browser, context, page = fresh
+                            continue
+                        break
+                    if nav_error is not None:
+                        if recover_page() is None:
+                            raise StopRun("the browser keeps closing -- ending this run")
+                        print(f"  (couldn't load this search after 3 tries, will retry it next run: {nav_error})")
                         active.remove(role)
                         continue
                     time.sleep(2)
@@ -1173,11 +1232,10 @@ def run():
                             log_row([datetime.now(), SOURCE, card.get("title"), card.get("company"),
                                      "skipped", f"unexpected error: {e}"])
                             print(f"Skipped (unexpected error): {label} — {e}")
-                            try:
-                                if page.is_closed():
-                                    page = context.new_page()
-                            except Exception:
-                                pass
+                            fresh = recover_page()  # recover instead of failing every later job
+                            if fresh is None:
+                                raise StopRun("the browser keeps closing -- ending this run")
+                            browser, context, page = fresh
                             continue
 
                         guard.human_pause(pace)

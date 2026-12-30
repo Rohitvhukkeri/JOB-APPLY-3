@@ -91,8 +91,8 @@ def check_blocked(page):
         raise StopRun("Indeed session expired -- run: python login_capture.py indeed")
 
 
-def search_url(term: str, cfg: dict, page_no: int) -> str:
-    params = {"q": term, "l": cfg["location"], "fromage": cfg["days"], "sort": "date"}
+def search_url(term: str, cfg: dict, page_no: int, location: str | None = None) -> str:
+    params = {"q": term, "l": location or cfg["location"], "fromage": cfg["days"], "sort": "date"}
     if page_no > 1:
         params["start"] = (page_no - 1) * 10
     return "https://in.indeed.com/jobs?" + urlencode(params)
@@ -155,14 +155,16 @@ def run():
             except Exception:
                 pass
 
-            for term in terms:
+            # Every term in every city (indeed_settings.locations, else the single location).
+            queries = [(t, loc) for loc in (cfg.get("locations") or [cfg["location"]]) for t in terms]
+            for term, loc in queries:
                 for page_no in range(1, int(cfg["max_pages_per_term"]) + 1):
                     if opened >= int(cfg["max_tabs_per_run"]):
                         break
                     if not guard.take("indeed", "searches", profile):
                         raise StopRun("today's Indeed search budget is used up (safety: in profile.yaml)")
-                    print(f"\n--- Indeed: {term}, page {page_no} ---")
-                    page.goto(search_url(term, cfg, page_no), wait_until="domcontentloaded")
+                    print(f"\n--- Indeed: {term} in {loc}, page {page_no} ---")
+                    page.goto(search_url(term, cfg, page_no, loc), wait_until="domcontentloaded")
                     time.sleep(5)
                     check_blocked(page)
                     cards = [c for c in easy_apply_cards(page) if c["jk"] not in seen]

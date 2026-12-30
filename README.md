@@ -135,6 +135,20 @@ your first run, and watch the browser window while it works:
 python naukri_apply.py
 ```
 
+### Run every platform with npm (Windows)
+
+Needs Node.js; there is nothing to `npm install`.
+
+```bash
+npm start            # Naukri, then LinkedIn, then Indeed, without prompts
+npm run naukri       # one platform only (also: linkedin, indeed)
+npm run check        # show search terms, limits and usage; applies to nothing
+```
+
+Indeed runs last because it only opens filled-in applications: you review and
+submit them, then close Chrome. Daily limits are under `safety:` in
+`profile.yaml`; once they are used up, the next run continues the next day.
+
 ### Resume refresh (optional)
 
 ```bash

@@ -1,0 +1,13 @@
+{
+  "name": "job-apply",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Runs the Naukri, LinkedIn and Indeed job-apply scripts one after another",
+  "scripts": {
+    "start": "node run_platforms.js",
+    "naukri": "node run_platforms.js naukri",
+    "linkedin": "node run_platforms.js linkedin",
+    "indeed": "node run_platforms.js indeed",
+    "check": "node run_platforms.js --check"
+  }
+}

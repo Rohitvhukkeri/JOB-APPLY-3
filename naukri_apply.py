@@ -29,6 +29,21 @@ from common.human_input import ask_user
 SESSION_FILE = "session_naukri.json"
 LOG_FILE = "applications_log.csv"
 REMOTE_TAG = " (remote)"   # marks a remote_search_terms entry in the search list
+CITY_TAG = " @"            # "React JS Developer @pune" = the same search in another city (search_cities)
+
+
+def split_city(role: str) -> tuple[str, str | None]:
+    """'React JS Developer @pune' -> ('React JS Developer', 'pune'); no tag -> (role, None)."""
+    if CITY_TAG in role:
+        base, city = role.rsplit(CITY_TAG, 1)
+        return base, city.strip() or None
+    return role, None
+
+
+def search_cities(profile) -> list[str]:
+    """search_cities from profile.yaml, falling back to the single search_city."""
+    cities = profile.data.get("search_cities") or [profile.data.get("search_city") or ""]
+    return [c.strip().lower().replace(" ", "-") for c in cities if c and c.strip()]
 EXTERNAL_FILE = "external_jobs.csv"
 
 STOP_PHRASES = [
@@ -154,6 +169,7 @@ def title_tech_overridable(title: str, naukri_keyskills: bool) -> bool:
 
 def passes_filters(card: dict, profile: Profile, role: str, check_title: bool = True,
                    title_tech_ok: bool = False) -> tuple[bool, str]:
+    role = split_city(role.removesuffix(REMOTE_TAG))[0]  # "X @pune (remote)" -> "X" for keyword lookup
     title = (card.get("title") or "").lower()
     company = (card.get("company") or "").lower()
 
@@ -983,14 +999,6 @@ def run():
     print(f"Searching jobs posted in the last {job_age} days (covers the gap since your last run).")
     with sync_playwright() as p:
         browser_mode = profile.data.get("browser_mode", "visible")
-        if browser_mode == "headless":
-            browser = p.chromium.launch(headless=True, slow_mo=150)
-        elif browser_mode == "minimized":
-            browser = p.chromium.launch(headless=False, slow_mo=150, args=["--start-minimized"])
-        else:
-            browser = p.chromium.launch(headless=False, slow_mo=150)
-        context = browser.new_context(storage_state=SESSION_FILE)
-        page = context.new_page()
         external_opened = 0
 
         # Naukri caps applications per day. When the cap is hit, the Apply click
@@ -1005,13 +1013,50 @@ def run():
             except Exception:
                 pass
 
-        context.on("response", _watch_apply_quota)
+        def open_session():
+            if browser_mode == "headless":
+                b = p.chromium.launch(headless=True, slow_mo=150)
+            elif browser_mode == "minimized":
+                b = p.chromium.launch(headless=False, slow_mo=150, args=["--start-minimized"])
+            else:
+                b = p.chromium.launch(headless=False, slow_mo=150)
+            c = b.new_context(storage_state=SESSION_FILE)
+            c.on("response", _watch_apply_quota)
+            return b, c, c.new_page()
+
+        browser, context, page = open_session()
+        # A crashed/closed browser used to fail every remaining search one by one.
+        # Now it is reopened (a couple of times per run) and the search retried.
+        reopens_left = 2
+
+        def recover_page():
+            """Returns a usable (browser, context, page), reopening what died; None if out of retries."""
+            nonlocal reopens_left
+            try:
+                if browser.is_connected() and not page.is_closed():
+                    return browser, context, page
+                if browser.is_connected():
+                    return browser, context, context.new_page()
+            except Exception:
+                pass
+            if reopens_left <= 0:
+                return None
+            reopens_left -= 1
+            print("  (browser was closed or crashed -- reopening it)")
+            try:
+                browser.close()
+            except Exception:
+                pass
+            return open_session()
         # Shared across searches AND across runs (seen_jobs.json), so a job found by
         # "React JS" isn't reopened under "Node JS", and yesterday's jobs don't eat
         # today's search budget.
         seen_job_ids = SeenJobs("naukri")
         print(f"{len(seen_job_ids)} jobs already looked at in the last few days won't be re-checked.")
         searches = job_match.search_terms(profile)
+        # search_cities: every term again for each extra city (first city = untagged).
+        searches += [t + CITY_TAG + c for c in search_cities(profile)[1:]
+                     for t in job_match.search_terms(profile)]
         # remote_search_terms: the same term again, but Naukri's "Remote" work-mode
         # filter instead of search_city -- remote jobs listed under another city.
         searches += [t + REMOTE_TAG for t in profile.data.get("remote_search_terms") or []
@@ -1051,13 +1096,14 @@ def run():
                     active.remove(role)
                     continue
                 remote = role.endswith(REMOTE_TAG)
-                slug = role.removesuffix(REMOTE_TAG).lower().replace(" ", "-")
+                base_role, tagged_city = split_city(role.removesuffix(REMOTE_TAG))
+                slug = base_role.lower().replace(" ", "-")
 
                 # Confirmed pattern: Naukri appends "-N" directly to the slug
                 # for page N (page 1 has no suffix), e.g.
                 # azure-data-engineer-jobs-2 for page 2.
                 page_suffix = "" if page_no == 1 else f"-{page_no}"
-                city = (profile.data.get("search_city") or "").strip().lower().replace(" ", "-")
+                city = tagged_city or (search_cities(profile) or [""])[0]
                 city_part = f"-in-{city}" if city and not remote else ""
                 url = (
                     f"https://www.naukri.com/{slug}-jobs{city_part}{page_suffix}"
@@ -1071,13 +1117,39 @@ def run():
                           "continuing tomorrow keeps the account looking human.")
                     stopped_entirely = True
                     break
-                try:
-                    page.goto(url)
-                    page.wait_for_selector('.srp-jobtuple-wrapper[data-job-id]', timeout=10000)
-                except PWTimeout:
-                    pass
-                except Exception as e:
-                    print(f"  (navigation error, treating as end of results for this role: {e})")
+                # Up to 3 tries: a slow load or a crashed browser no longer drops the search.
+                nav_error = None
+                for attempt in range(3):
+                    nav_error = None
+                    try:
+                        page.goto(url, timeout=45000)
+                    except Exception as e:
+                        nav_error = e
+                        print(f"  (search page didn't load, try {attempt + 1}/3: {str(e).splitlines()[0]})")
+                        fresh = recover_page()
+                        if fresh is None:
+                            break
+                        browser, context, page = fresh
+                        time.sleep(5 * (attempt + 1))
+                        continue
+                    try:
+                        page.wait_for_selector('.srp-jobtuple-wrapper[data-job-id]', timeout=15000)
+                    except PWTimeout:
+                        pass  # genuinely no results, or a stop page -- checked below
+                    except Exception as e:
+                        nav_error = e
+                        fresh = recover_page()
+                        if fresh is None:
+                            break
+                        browser, context, page = fresh
+                        continue
+                    break
+                if nav_error is not None:
+                    if recover_page() is None:
+                        print("STOPPING: the browser keeps closing -- ending this run.")
+                        stopped_entirely = True
+                        break
+                    print(f"  (couldn't load this search after 3 tries, will retry it next run: {nav_error})")
                     active.remove(role)
                     continue
                 time.sleep(1)
@@ -1298,11 +1370,12 @@ def run():
                         log_row([datetime.now(), "naukri", card.get("title"),
                                   card.get("company"), "skipped", f"unexpected error: {e}"])
                         print(f"Skipped (unexpected error): {card.get('title')} @ {card.get('company')} — {e}")
-                        try:
-                            if page.is_closed():
-                                page = context.new_page()  # recover instead of failing every later job
-                        except Exception:
-                            pass
+                        fresh = recover_page()  # recover instead of failing every later job
+                        if fresh is None:
+                            print("STOPPING: the browser keeps closing -- ending this run.")
+                            stopped_entirely = True
+                            break
+                        browser, context, page = fresh
                         continue
 
                     guard.human_pause(profile.pace_seconds_between_actions)
